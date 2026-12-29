@@ -22,11 +22,8 @@
 //! `u64` so the operand class is unambiguously the 64-bit GPR view.
 //! The cross-boundary casts are explicit:
 //!
-//!   - `u64::try_from(v).unwrap()` widens `usize` → `u64`. Infallible
-//!     on every supported Rust target (`usize` is at most 64 bits
-//!     everywhere today), and the `.unwrap()` documents that any
-//!     failure would be a target-property issue rather than a runtime
-//!     one.
+//!   - `as u64` zero-extends `usize` on `arm64_32` and is a no-op on
+//!     LP64 targets.
 //!   - `as usize` narrows `u64` → `usize` at the return. Truncates on
 //!     `arm64_32` by design — the saved PC/SP there is a 32-bit host
 //!     pointer that fits exactly in the low 32 bits of the register —
@@ -111,25 +108,19 @@ pub unsafe fn resume_to_exception_handler(
     payload1: usize,
     payload2: usize,
 ) -> ! {
-    // The asm operands name registers explicitly (`in("x0")` etc.), so the
-    // `asm_sub_register` lint doesn't fire here even with `usize` operands.
-    // Widen anyway for consistency with the rest of this module's "register-
-    // bearing locals are `u64`" rule — see module docs.
-    let pc = u64::try_from(pc).unwrap();
-    let sp = u64::try_from(sp).unwrap();
-    let fp = u64::try_from(fp).unwrap();
-    let payload1 = u64::try_from(payload1).unwrap();
-    let payload2 = u64::try_from(payload2).unwrap();
+    // Use direct casts for the 64-bit register inputs. In unoptimized builds,
+    // `try_from` creates temporaries that ASan can poison after `resume_tailcc`
+    // calls `__asan_handle_no_return`. The jump skips their stack cleanup.
     unsafe {
         core::arch::asm!(
             "mov sp, x2",
             "mov fp, x3",
             "br x4",
-            in("x0") payload1,
-            in("x1") payload2,
-            in("x2") sp,
-            in("x3") fp,
-            in("x4") pc,
+            in("x0") payload1 as u64,
+            in("x1") payload2 as u64,
+            in("x2") sp as u64,
+            in("x3") fp as u64,
+            in("x4") pc as u64,
             options(nostack, nomem, noreturn),
         );
     }
