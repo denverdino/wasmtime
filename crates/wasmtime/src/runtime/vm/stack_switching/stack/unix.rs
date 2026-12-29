@@ -3,11 +3,11 @@
 //!
 //! ```text
 //! 0xB000 +-----------------------+   <- top of stack (TOS)
-//!        | saved RIP             |
+//!        | saved PC              |
 //! 0xAff8 +-----------------------+
-//!        | saved RBP             |
+//!        | saved FP              |
 //! 0xAff0 +-----------------------+
-//!        | saved RSP             |
+//!        | saved SP              |
 //! 0xAfe8 +-----------------------+   <- beginning of "control context",
 //!        | args_capacity         |
 //! 0xAfe0 +-----------------------+
@@ -30,16 +30,16 @@
 //!
 //! 1.
 //! If the continuation is currently active (i.e., running directly, or ancestor
-//! of the running continuation), it stores the PC, RSP, and RBP of the *parent*
+//! of the running continuation), it stores the PC, SP, and FP of the *parent*
 //! of the running continuation.
 //!
 //! 2.
-//! If the picture shows a suspended computation, the fields store the PC, RSP,
-//! and RBP at the time of the suspension.
+//! If the picture shows a suspended computation, the fields store the PC, SP,
+//! and FP at the time of the suspension.
 //!
 //! Note that this design ensures that external tools can construct backtraces
 //! in the presence of stack switching by using frame pointers only: The
-//! wasmtime_continuation_start trampoline uses the address of the RBP field in the
+//! wasmtime_continuation_start trampoline uses the address of the FP field in the
 //! control context (0xAff0 above) as its frame pointer. This means that when
 //! passing the wasmtime_continuation_start frame while doing frame pointer walking,
 //! the parent of that frame is the last frame in the parent of this
@@ -167,6 +167,16 @@ pub struct VMContinuationStack {
     allocator: Allocator,
 }
 
+fn ensure_control_data_fits(total_control_size: usize, usable_len: usize) -> Result<()> {
+    ensure!(
+        total_control_size <= usable_len,
+        "continuation function type requires {total_control_size} bytes \
+         of stack control data, which exceeds the {usable_len}-byte \
+         usable stack allocation",
+    );
+    Ok(())
+}
+
 impl VMContinuationStack {
     pub fn new(size: usize) -> io::Result<Self> {
         // Round up our stack size request to the nearest multiple of the
@@ -281,7 +291,7 @@ impl VMContinuationStack {
 
     pub fn control_context_instruction_pointer(&self) -> usize {
         // See picture at top of this file:
-        // RIP is stored 8 bytes below top of stack.
+        // PC is stored 8 bytes below top of stack.
         unsafe {
             let ptr = self.top.as_ptr().sub(8).cast::<usize>();
             *ptr
@@ -290,7 +300,7 @@ impl VMContinuationStack {
 
     pub fn control_context_frame_pointer(&self) -> usize {
         // See picture at top of this file:
-        // RBP is stored 16 bytes below top of stack.
+        // FP is stored 16 bytes below top of stack.
         unsafe {
             let ptr = self.top.as_ptr().sub(16).cast::<usize>();
             *ptr
@@ -299,7 +309,7 @@ impl VMContinuationStack {
 
     pub fn control_context_stack_pointer(&self) -> usize {
         // See picture at top of this file:
-        // RSP is stored 24 bytes below top of stack.
+        // SP is stored 24 bytes below top of stack.
         unsafe {
             let ptr = self.top.as_ptr().sub(24).cast::<usize>();
             *ptr
@@ -307,13 +317,13 @@ impl VMContinuationStack {
     }
 
     /// This function installs the launchpad for the computation to run on the
-    /// fiber, such that executing a `stack_switch` instruction on the stack
+    /// continuation, such that executing a `stack_switch` instruction on the stack
     /// actually runs the desired computation.
     ///
     /// Concretely, switching to the stack prepared by this function
     /// causes that we enter `wasmtime_continuation_start`, which then in turn
-    /// calls `fiber_start` with  the following arguments:
-    /// TOS, func_ref, caller_vmctx, args_ptr, args_capacity
+    /// calls `fiber_start` with the following arguments:
+    /// func_ref, caller_vmctx, args_ptr, return_value_count
     ///
     /// Note that at this point we also allocate persistent launch storage for
     /// the args buffer and, when `gc_refs` is true, its parallel
@@ -334,8 +344,8 @@ impl VMContinuationStack {
     ///       TOS       | Contents
     ///  ---------------|-------------------------------------------------------
     ///       -0x08     | address of wasmtime_continuation_start function (future PC)
-    ///       -0x10     | TOS - 0x10 (future RBP)
-    ///       -0x18     | TOS - 0x40 - s (future RSP)
+    ///       -0x10     | TOS - 0x10 (future FP)
+    ///       -0x18     | TOS - 0x40 - s (future SP)
     ///       -0x20     | args_capacity
     ///
     ///
@@ -349,9 +359,9 @@ impl VMContinuationStack {
     ///       -0x38 - s | args (of type *mut VMHostArray)
     ///       -0x40 - s | return_value_count
     ///
-    /// The saved RSP points at `TOS - 0x40 - s`. On entry,
+    /// The saved SP points at `TOS - 0x40 - s`. On entry,
     /// `wasmtime_continuation_start` pops the four launch-record words, leaving
-    /// RSP at `TOS - 0x20 - s`, immediately below the persistent buffers.
+    /// SP at `TOS - 0x20 - s`, immediately below the persistent buffers.
     /// Subsequent stack frames grow towards lower addresses and may reuse the
     /// consumed launch-record storage.
     pub fn initialize(
@@ -384,12 +394,7 @@ impl VMContinuationStack {
             }
             Allocator::Custom => self.len,
         };
-        ensure!(
-            layout.total_control_size <= usable_len,
-            "continuation function type requires {} bytes of stack control data, \
-             which exceeds the {usable_len}-byte usable stack allocation",
-            layout.total_control_size,
-        );
+        ensure_control_data_fits(layout.total_control_size, usable_len)?;
         ensure!(
             layout.required_stack_size <= usable_len,
             "continuation function type requires {} bytes of stack control data \
@@ -457,6 +462,12 @@ impl VMContinuationStack {
 
         Ok(())
     }
+}
+
+#[test]
+fn control_data_must_fit_within_the_usable_stack() {
+    assert!(ensure_control_data_fits(0x2040, 0x2000).is_err());
+    assert!(ensure_control_data_fits(0x2040, 0x2040).is_ok());
 }
 
 impl Drop for VMContinuationStack {
@@ -548,10 +559,14 @@ cfg_select! {
         mod x86_64;
         use x86_64::*;
     }
+    target_arch = "aarch64" => {
+        mod aarch64;
+        use aarch64::*;
+    }
     _ => {
         // Note that this should be unreachable: In stack.rs, we currently select
-        // the module defined in the current file only if we are on unix AND
-        // x86_64.
+        // the module defined in the current file only on supported 64-bit Unix
+        // architectures.
         compile_error!("the stack switching feature is not supported on this CPU architecture");
     }
 }

@@ -1294,12 +1294,12 @@ fn cont_new_rejects_signature_without_runtime_headroom() -> Result<()> {
     config.wasm_function_references(true);
     config.wasm_exceptions(true);
 
-    // A 32-KiB production stack has ample room for ordinary continuations and
-    // can even initialize the 511-parameter signature from #13020. A still
-    // larger signature must be rejected when its persistent control data,
-    // compiled array-to-Wasm trampoline frame, and outgoing arguments cannot
-    // all fit.
-    config.async_stack_size(32 << 10);
+    // Reserve one host page of fixed runtime headroom, plus 28 KiB for
+    // control data, trampoline spills and outgoing arguments. This keeps
+    // the original 32-KiB stack on 4-KiB hosts. On 16-KiB hosts the stack
+    // rounds up to 48 KiB, so the 511-parameter case from #13020 still fits.
+    let page_size = rustix::param::page_size();
+    config.async_stack_size(page_size + (28 << 10));
     config.max_wasm_stack(4 << 10);
 
     let engine = Engine::new(&config)?;
@@ -1345,6 +1345,12 @@ fn cont_new_rejects_signature_without_runtime_headroom() -> Result<()> {
     medium.call(&mut store, ())?;
 
     let large = instance.get_typed_func::<(), ()>(&mut store, "large")?;
+    if page_size > 32 << 10 {
+        // With 64-KiB pages even the 800-parameter case fits in the
+        // additional page allocated above.
+        large.call(&mut store, ())?;
+        return Ok(());
+    }
     let error = large
         .call(&mut store, ())
         .expect_err("large continuation signature should exceed the stack allocation");

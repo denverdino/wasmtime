@@ -1,6 +1,17 @@
 use crate::ErrorExt;
 use wasmtime::*;
 
+fn stack_switching_supported() -> bool {
+    cfg!(any(
+        all(target_arch = "x86_64", unix),
+        all(
+            target_arch = "aarch64",
+            target_pointer_width = "64",
+            any(target_os = "linux", target_os = "macos"),
+        ),
+    ))
+}
+
 #[test]
 #[cfg_attr(miri, ignore)]
 fn wasm_export_tags() -> Result<()> {
@@ -93,16 +104,15 @@ fn stack_switching_cont_new_high_arity_rejected() -> Result<()> {
 
     // Use a small continuation stack so we can overflow it with fewer
     // than 1000 params (the wasmparser limit for function params).
-    // With async_stack_size = 8192:
-    //   VMContinuationStack::new rounds to page size (8192), adds a
-    //   guard page, so total mmap = 12288 but usable = 8192.
-    //   800 params * 16 bytes + 64 byte header = 12864 > 8192.
+    // With 4-KiB pages, the control data alone needs 12864 > 8192 bytes.
+    // With larger pages the allocation rounds up, but we also need a full
+    // page of runtime headroom, so the continuation must still be rejected.
     config.async_stack_size(8192);
     config.max_wasm_stack(4096);
 
     let Ok(engine) = Engine::new(&config) else {
         // Stack switching is not supported on all platforms; skip gracefully.
-        assert!(!(cfg!(target_arch = "x86_64") && cfg!(unix)));
+        assert!(!stack_switching_supported());
         return Ok(());
     };
 
@@ -134,12 +144,12 @@ fn stack_switching_cont_new_high_arity_rejected() -> Result<()> {
     return Ok(());
 }
 
-// Regression test for #13703: with async_stack_size=8192 and 600 params, the
-// control data (600 * 16 + 64 = 9664 bytes) fits within the total mmap
-// allocation (12288 = 8192 + 4096 guard) but exceeds the usable stack space
-// (8192). Before the fix, the bounds check compared against self.len (which
-// includes the guard page), so this case passed the check and then wrote
-// into the guard page, causing a segfault.
+// Regression test for #13703: on a host with 4-KiB pages, with
+// async_stack_size=8192 and 600 params, the control data (600 * 16 + 64 = 9664
+// bytes) fits within the total mmap allocation (12288 = 8192 + 4096 guard) but
+// exceeds the usable stack space (8192). Before the fix, the bounds check
+// compared against self.len (which includes the guard page), so this case
+// passed the check and then wrote into the guard page, causing a segfault.
 #[test]
 #[cfg_attr(miri, ignore)]
 fn stack_switching_cont_new_guard_page_arity_rejected() -> Result<()> {
@@ -152,13 +162,11 @@ fn stack_switching_cont_new_guard_page_arity_rejected() -> Result<()> {
 
     let Ok(engine) = Engine::new(&config) else {
         // Stack switching is not supported on all platforms; skip gracefully.
-        assert!(!(cfg!(target_arch = "x86_64") && cfg!(unix)));
+        assert!(!stack_switching_supported());
         return Ok(());
     };
 
-    // 600 params: control data = 600 * 16 + 64 = 9664 bytes.
-    // This exceeds the 8192-byte usable stack but fits within the
-    // 12288-byte total allocation (including guard page).
+    // On larger pages this also exercises the runtime headroom check.
     let n_params = 600;
     let params: String = (0..n_params).map(|_| " i32").collect();
     let wat = format!(

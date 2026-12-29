@@ -16,7 +16,7 @@ use crate::runtime::vm::{VMContext, VMFuncRef};
 /// Calculate the native stack space needed to reach the
 /// continuation's entry function.
 ///
-/// On x86_64, the array-to-Wasm trampoline needs at most one
+/// On x86_64 and AArch64, the array-to-Wasm trampoline reserves up to one
 /// `ValRaw`-sized spill slot per live parameter or result and one
 /// dynamically allocated outgoing slot per parameter for a core Wasm
 /// entry continuation function. We retain one host page for the
@@ -56,7 +56,17 @@ pub(crate) fn continuation_runtime_headroom(
 }
 
 cfg_select! {
-    all(feature = "stack-switching", unix, target_arch = "x86_64") => {
+    all(
+        feature = "stack-switching",
+        target_pointer_width = "64",
+        any(
+            all(unix, target_arch = "x86_64"),
+            all(
+                target_arch = "aarch64",
+                any(target_os = "linux", target_os = "macos"),
+            ),
+        ),
+    ) => {
         mod unix;
         use unix as imp;
     }
